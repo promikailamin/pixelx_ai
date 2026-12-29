@@ -38,11 +38,15 @@ public final class ParityCheck {
         String[] lines = {"        TextView title = findViewById(R.id.", "        Button save = (Bu", "        super.onRes"};
         for (String line : lines) {
             long t = System.nanoTime();
-            String added = engine.complete(facts, head + line, 24, 0.05f);
+            String added = engine.complete(facts, head + line, 80, 0.3f, null);
             System.out.printf("%s|%s   (%d ms)%n", line, added, (System.nanoTime() - t) / 1_000_000);
         }
+        String block = head + "        for (int i = 0; i < items.size(); i++) {\n";
+        System.out.println("--- block ---\n" + engine.complete(facts, block + "            ", 80, 0.3f, null) + "\n---");
+        if (Engine.depth("a(\"}\", '{') {") != 1) fail("bracket depth");
+
         long t = System.nanoTime();
-        engine.complete(facts, head + lines[2] + "u", 24, 0.05f);
+        engine.complete(facts, head + lines[2] + "u", 80, 0.3f, null);
         System.out.printf("next keystroke: %d ms%n", (System.nanoTime() - t) / 1_000_000);
     }
 

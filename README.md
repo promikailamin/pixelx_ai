@@ -3,7 +3,7 @@
 A very small model that finishes the line of code at the cursor, made only for
 [PixelX](https://github.com/promikailamin/pixelx). No chat, no prompts, no natural-language data:
 it reads the code before the cursor (and the ids of the layouts the file uses) and writes the rest
-of the line.
+of the line, plus further lines while it stays sure and they belong to the same statement or block.
 
 | Part | Where |
 |---|---|
