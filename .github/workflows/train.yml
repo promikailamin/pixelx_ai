@@ -1,0 +1,108 @@
+name: Train model
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Training time (at most 5.2)
+        default: "5.0"
+      size:
+        type: choice
+        options: [auto, small, medium]
+        default: auto
+      resume:
+        type: boolean
+        description: Continue from the released checkpoint
+        default: false
+  push:
+    branches: [main]
+    paths: [train.request]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: train
+  cancel-in-progress: true
+
+env:
+  TORCH_INDEX: https://download.pytorch.org/whl/cpu
+
+jobs:
+  # A short job of its own, so that its log (what this runner can do) is readable at once.
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q numpy torch --index-url $TORCH_INDEX --extra-index-url https://pypi.org/simple
+      - name: Runner capabilities
+        run: |
+          set -o pipefail
+          { lscpu | head -30; free -h; df -h .; python pxai/train.py --hours 5 --probe; } | tee probe.txt
+          { echo '```'; cat probe.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  train:
+    needs: probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PXAI_RELEASE: model-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: pip install -q numpy torch --index-url $TORCH_INDEX --extra-index-url https://pypi.org/simple
+
+      - name: Settings and release
+        id: cfg
+        run: |
+          value() { grep -E "^$1=" train.request | cut -d= -f2; }
+          if [ "${{ github.event_name }}" = push ]; then
+            H=$(value hours); S=$(value size); R=$(value resume)
+          else
+            H="${{ inputs.hours }}"; S="${{ inputs.size }}"; R="${{ inputs.resume }}"
+          fi
+          echo "hours=$H" >> "$GITHUB_OUTPUT"
+          echo "size=$S" >> "$GITHUB_OUTPUT"
+          gh release view "$PXAI_RELEASE" >/dev/null 2>&1 ||
+            gh release create "$PXAI_RELEASE" --title "PixelX AI model" --notes "Latest trained model, checkpoint and report."
+          if [ "$R" = true ]; then
+            gh release download "$PXAI_RELEASE" -p checkpoint.pt -D previous
+          fi
+
+      - name: Train
+        run: |
+          python -u pxai/train.py --data data --out out --hours "${{ steps.cfg.outputs.hours }}" \
+            --size "${{ steps.cfg.outputs.size }}" --resume previous/checkpoint.pt
+
+      - name: Check the Java runner against the trained model
+        run: |
+          python tests/parity.py data/tokenizer.json parity out/checkpoint.pt
+          javac -d parity/classes plugin/src/main/java/pro/pixelx/ai/*.java tests/ParityCheck.java
+          java -cp parity/classes pro.pixelx.ai.ParityCheck parity/model.bin parity
+
+      - name: Report
+        if: always()
+        run: |
+          if [ -f out/report.json ]; then
+            { echo '```json'; cat out/report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pixelx-ai-model
+          path: |
+            out/pixelx-ai.bin
+            out/report.json
+          if-no-files-found: ignore

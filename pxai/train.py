@@ -1,0 +1,218 @@
+"""Trains inside a time budget on a CPU, checkpoints often, resumes, and exports.
+
+    python train.py --data ../data --out ../out --hours 5
+    python train.py --data ../data --probe          (only measure the machine)
+"""
+import argparse
+import array
+import json
+import lzma
+import math
+import os
+import struct
+import subprocess
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from complete import score
+from export import export
+from model import PRESETS, Model
+from tokenizer import BOS, Tokenizer
+
+NEWLINE = 10
+BATCH = 32
+
+
+def load(paths):
+    records = []
+    for p in paths:
+        with lzma.open(p) as f:
+            raw = f.read()
+        at = 0
+        while at < len(raw):
+            h, b = struct.unpack_from("<HI", raw, at)
+            at += 6
+            ids = np.frombuffer(raw, "<u2", h + b, at)
+            at += 2 * (h + b)
+            records.append((ids[:h], ids[h:]))
+    return records
+
+
+class Batches:
+    def __init__(self, records, ctx, seed):
+        self.records, self.ctx = records, ctx
+        self.rng = np.random.default_rng(seed)
+        # Long files are seen more often; files that show layout ids five times more.
+        w = np.array([len(b) * (5 if len(h) else 1) for h, b in records], dtype=np.float64)
+        self.total = np.cumsum(w / w.sum())
+        self.starts = [np.concatenate(([0], np.flatnonzero(b[:-1] == NEWLINE) + 1)) for _, b in records]
+
+    def __call__(self, batch=BATCH):
+        x = np.zeros((batch, self.ctx + 1), dtype=np.int64)
+        y = np.full((batch, self.ctx + 1), -100, dtype=np.int64)
+        picks = np.searchsorted(self.total, self.rng.random(batch))
+        for row, i in enumerate(picks):
+            header, body = self.records[min(i, len(self.records) - 1)]
+            header = header[: self.ctx // 2]
+            lines = self.starts[i]
+            room = self.ctx - len(header)
+            last = np.searchsorted(lines, max(len(body) - room // 2, 0), side="right")
+            s = lines[self.rng.integers(0, max(last, 1))]
+            seq = np.concatenate(([BOS], header, body[s:s + room]))
+            x[row, : len(seq)] = seq
+            y[row, : len(seq)] = seq
+        return torch.from_numpy(x[:, :-1]), torch.from_numpy(y[:, 1:])
+
+
+def machine():
+    info = {"cpus": os.cpu_count(), "torch": torch.__version__, "threads": torch.get_num_threads()}
+    try:
+        text = Path("/proc/cpuinfo").read_text()
+        info["cpu"] = text.split("model name")[1].split("\n")[0].strip(" \t:")
+        info["flags"] = [f for f in ("avx2", "avx512f", "avx512_bf16", "amx_bf16") if f" {f}" in text]
+        mem = Path("/proc/meminfo").read_text().split("MemTotal:")[1].split()[0]
+        info["ram_gb"] = round(int(mem) / 1e6, 1)
+    except (OSError, IndexError):
+        pass
+    return info
+
+
+def loss_of(model, x, y, bf16):
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+        logits = model(x)
+    return F.cross_entropy(logits.float().flatten(0, 1), y.flatten())
+
+
+def speed(preset, bf16, steps=12):
+    """Training tokens per second of one preset."""
+    model = Model(PRESETS[preset])
+    opt = torch.optim.AdamW(model.parameters(), 1e-3, fused=True)
+    ctx = model.config["ctx"]
+    x = torch.randint(128, 4096, (BATCH, ctx))
+    start = None
+    for i in range(steps + 3):
+        if i == 3:
+            start = time.time()
+        loss_of(model, x, x, bf16).backward()
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+    return BATCH * ctx * steps / (time.time() - start), model.count()
+
+
+def probe(hours):
+    print("machine", json.dumps(machine()), flush=True)
+    results = {}
+    for preset in PRESETS:
+        for bf16 in (False, True):
+            tps, params = speed(preset, bf16)
+            results[(preset, bf16)] = tps
+            print(f"{preset:7s} bf16={bf16!s:5s} {params / 1e6:.2f}M params {tps:7.0f} tokens/s "
+                  f"-> {tps * hours * 3600 / 1e6:.0f}M tokens in {hours} h", flush=True)
+    # The larger model only if it still reads the data set about 1.3 times.
+    preset = "small"
+    if max(results[("medium", b)] for b in (False, True)) * hours * 3600 >= 110e6:
+        preset = "medium"
+    bf16 = results[(preset, True)] > results[(preset, False)] * 1.05
+    print("chosen:", preset, "bf16:", bf16, flush=True)
+    return preset, bf16
+
+
+def publish(files):
+    tag = os.environ.get("PXAI_RELEASE")
+    if tag:
+        r = subprocess.run(["gh", "release", "upload", tag, *map(str, files), "--clobber"])
+        print("published" if r.returncode == 0 else "publishing failed", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--data", default="data")
+    p.add_argument("--out", default="out")
+    p.add_argument("--hours", type=float, default=5.0)
+    p.add_argument("--size", default="auto", choices=["auto", *PRESETS])
+    p.add_argument("--resume", default="")
+    p.add_argument("--probe", action="store_true")
+    a = p.parse_args()
+    began = time.time()
+    torch.set_num_threads(os.cpu_count())
+    torch.manual_seed(1)
+
+    preset, bf16 = probe(a.hours)
+    if a.probe:
+        return
+    data, out = Path(a.data), Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    tok = Tokenizer.load(data / "tokenizer.json")
+    val = load([data / "val.bin.xz"])
+    train = load(sorted(data.glob("train-*.bin.xz")))
+    print("files", len(train), "tokens", sum(len(h) + len(b) for h, b in train), flush=True)
+
+    state = torch.load(a.resume, map_location="cpu") if a.resume and os.path.exists(a.resume) else None
+    config = state["config"] if state else PRESETS[preset if a.size == "auto" else a.size]
+    model = Model(config)
+    done_tokens = 0
+    decay = [p for p in model.parameters() if p.dim() > 1]
+    rest = [p for p in model.parameters() if p.dim() <= 1]
+    peak = 3e-3 if config["dim"] <= 192 else 2.2e-3
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": rest, "weight_decay": 0.0}],
+                            lr=peak, betas=(0.9, 0.95), fused=True)
+    if state:
+        model.load_state_dict(state["model"])
+        opt.load_state_dict(state["opt"])
+        done_tokens = state["tokens"]
+        peak *= 0.5
+        print("resumed after", done_tokens, "tokens", flush=True)
+    print("model", config, f"{model.count() / 1e6:.2f}M parameters", flush=True)
+
+    batches = Batches(train, config["ctx"], seed=done_tokens % 100003 + 1)
+    check = Batches(val, config["ctx"], seed=2)
+    fixed = [check() for _ in range(8)]
+    budget = a.hours * 3600 - 600  # the rest is for scoring and export
+    start, step, running, last_save = time.time(), 0, None, time.time()
+
+    def save(with_score):
+        torch.save({"config": config, "model": model.state_dict(), "opt": opt.state_dict(),
+                    "tokens": done_tokens}, out / "checkpoint.pt")
+        model.eval()
+        quantized = export(model, tok, out / "pixelx-ai.bin")
+        with torch.no_grad():
+            val_loss = sum(loss_of(quantized, x, y, False).item() for x, y in fixed) / len(fixed)
+        report = dict(machine=machine(), config=config, parameters=model.count(), tokens=done_tokens,
+                      val_loss_int8=round(val_loss, 4), model_bytes=(out / "pixelx-ai.bin").stat().st_size)
+        if with_score:
+            report["completion"] = score(quantized, tok, val)
+        (out / "report.json").write_text(json.dumps(report, indent=1))
+        print("report", json.dumps(report), flush=True)
+        publish([out / "pixelx-ai.bin", out / "checkpoint.pt", out / "report.json"])
+        model.train()
+
+    while (elapsed := time.time() - start) < budget:
+        warm = min(1.0, (step + 1) / 300)
+        lr = peak * warm * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * elapsed / budget)))
+        for g in opt.param_groups:
+            g["lr"] = lr
+        x, y = batches()
+        loss = loss_of(model, x, y, bf16)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        step += 1
+        done_tokens += x.numel()
+        running = loss.item() if running is None else 0.98 * running + 0.02 * loss.item()
+        if step % 100 == 0 or step == 10:
+            print(f"step {step} loss {running:.3f} lr {lr:.2e} tokens {done_tokens / 1e6:.1f}M "
+                  f"{step * x.numel() / elapsed:.0f} tok/s {elapsed / 3600:.2f} h", flush=True)
+        if time.time() - last_save > 1800:
+            save(False)
+            last_save = time.time()
+    save(True)
+    print("finished in", round((time.time() - began) / 3600, 2), "h", flush=True)
+
+
+if __name__ == "__main__":
+    main()

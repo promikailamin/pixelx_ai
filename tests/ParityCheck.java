@@ -1,0 +1,49 @@
+package pro.pixelx.ai;
+
+import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.List;
+
+/** The Java runner must agree with the PyTorch model. Input files come from tests/parity.py. */
+public final class ParityCheck {
+    public static void main(String[] args) throws Exception {
+        Model model = new Model(new FileInputStream(args[0]));
+        String code = new String(Files.readAllBytes(Paths.get(args[1], "code.txt")), StandardCharsets.US_ASCII);
+        String[] want = new String(Files.readAllBytes(Paths.get(args[1], "expect.txt")),
+                StandardCharsets.US_ASCII).split("\n");
+        List<Integer> ids = model.tokenizer.encode(code);
+        StringBuilder got = new StringBuilder();
+        for (int id : ids) got.append(id).append(' ');
+        if (!got.toString().trim().equals(want[0])) fail("tokenizer differs");
+        float[] state = null;
+        for (int p = 0; p < ids.size(); p++) state = model.step(ids.get(p), p);
+        float[] logits = model.logits(state);
+        String[] expected = want[1].split(" ");
+        for (int i = 0; i < expected.length; i++) {
+            float e = Float.parseFloat(expected[i]);
+            if (Math.abs(e - logits[i]) > 0.02 + 0.002 * Math.abs(e)) fail("logit " + i + ": " + logits[i] + " != " + e);
+        }
+        System.out.println("tokenizer and " + logits.length + " logits agree over " + ids.size() + " tokens");
+
+        Engine engine = new Engine(new FileInputStream(args[0]));
+        String facts = "// layout activity_main: TextView id=title, Button id=save\n";
+        String head = "public class MainActivity extends Activity {\n    protected void onCreate(Bundle b) {\n"
+                + "        super.onCreate(b);\n        setContentView(R.layout.activity_main);\n";
+        String[] lines = {"        TextView title = findViewById(R.id.", "        Button save = (Bu", "        super.onRes"};
+        for (String line : lines) {
+            long t = System.nanoTime();
+            String added = engine.complete(facts, head + line, 24, 0.05f);
+            System.out.printf("%s|%s   (%d ms)%n", line, added, (System.nanoTime() - t) / 1_000_000);
+        }
+        long t = System.nanoTime();
+        engine.complete(facts, head + lines[2] + "u", 24, 0.05f);
+        System.out.printf("next keystroke: %d ms%n", (System.nanoTime() - t) / 1_000_000);
+    }
+
+    private static void fail(String why) {
+        System.out.println("FAILED: " + why);
+        System.exit(1);
+    }
+}
