@@ -20,10 +20,11 @@ on:
 
 permissions:
   contents: write
+  actions: write            # a run starts the next one
 
 concurrency:
   group: train
-  cancel-in-progress: true
+  cancel-in-progress: false      # the next run of the chain waits for this one
 
 env:
   TORCH_INDEX: https://download.pytorch.org/whl/cpu
@@ -96,6 +97,19 @@ jobs:
         run: |
           if [ -f out/report.json ]; then
             { echo '```json'; cat out/report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Start the next run
+        run: |
+          gh release download "$PXAI_RELEASE" -p history.json -D . || true
+          git fetch -q --depth 1 origin main
+          git show FETCH_HEAD:train.request > latest.request       # chain=false there stops the chain
+          NEXT=$(python pxai/rounds.py out/report.json history.json latest.request)
+          echo "$NEXT" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release upload "$PXAI_RELEASE" history.json --clobber
+          if [ "$NEXT" = continue ]; then
+            gh workflow run train.yml --ref main -f hours="${{ steps.cfg.outputs.hours }}" \
+              -f size="${{ steps.cfg.outputs.size }}" -f resume=true
           fi
 
       - uses: actions/upload-artifact@v4

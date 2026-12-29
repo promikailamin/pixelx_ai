@@ -45,6 +45,12 @@ public final class ParityCheck {
         System.out.println("--- block ---\n" + engine.complete(facts, block + "            ", 80, 0.3f, null) + "\n---");
         if (Engine.depth("a(\"}\", '{') {") != 1) fail("bracket depth");
 
+        String scope = Engine.scope("class A {\n    void f() {\n        if (x) {\n            Toast.");
+        if (Engine.depth(scope) != 1 || !scope.startsWith("        if")) fail("scope: " + scope);
+        if (!Engine.closers("", "a.set(new B() {\n    public void c() {")
+                .equals("\n    }\n});")) fail("closers: " + Engine.closers("", "a.set(new B() {\n    public void c() {"));
+        System.out.println("--- if ---\n" + engine.complete(facts, head + "        if (test) {\n            Toast.", 96, 0.3f, null) + "\n---");
+
         long t = System.nanoTime();
         engine.complete(facts, head + lines[2] + "u", 80, 0.3f, null);
         System.out.printf("next keystroke: %d ms%n", (System.nanoTime() - t) / 1_000_000);

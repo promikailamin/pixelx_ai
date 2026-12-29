@@ -1,4 +1,5 @@
 # Edit and push this file to start a training run.
 hours=5.0
 size=auto
-resume=false
+resume=true
+chain=true

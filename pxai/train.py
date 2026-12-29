@@ -117,7 +117,15 @@ def probe(hours):
     if max(results[("medium", b)] for b in (False, True)) * hours * 3600 >= 110e6:
         preset = "medium"
     bf16 = results[(preset, True)] > results[(preset, False)] * 1.05
-    print("chosen:", preset, "bf16:", bf16, flush=True)
+    # Half the "cpus" of a runner are second threads of a core; using them can cost speed.
+    all_threads = torch.get_num_threads()
+    half = max(1, all_threads // 2)
+    torch.set_num_threads(half)
+    tps = speed(preset, bf16)[0]
+    print(f"{half} threads: {tps:.0f} tokens/s ({all_threads} threads: {results[(preset, bf16)]:.0f})", flush=True)
+    if tps <= results[(preset, bf16)] * 1.05:
+        torch.set_num_threads(all_threads)
+    print("chosen:", preset, "bf16:", bf16, "threads:", torch.get_num_threads(), flush=True)
     return preset, bf16
 
 

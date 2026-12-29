@@ -145,5 +145,40 @@ def main(src, out):
     print("files", len(train) + len(val), "tokens", total, "files with layout facts", with_facts)
 
 
+def extend(src, data, prefix):
+    """Adds shards of new sources to an existing data set, with the same tokenizer and check files."""
+    from train import load                  # only needed here
+    tok = Tokenizer.load(os.path.join(data, "tokenizer.json"))
+    existing = sorted(n for n in os.listdir(data) if n.endswith(".bin.xz") and not n.startswith(prefix))
+    seen = {hashlib.sha1(b.tobytes()).digest() for _, b in load(os.path.join(data, n) for n in existing)}
+    records = []
+    for repo in sorted(os.listdir(src)):
+        n = 0
+        for _, header, body in files(os.path.join(src, repo)):
+            h, b = tok.encode(header)[:160], tok.encode(body)
+            ids = array.array("H", b)
+            key = hashlib.sha1(ids.tobytes()).digest()
+            if key not in seen:
+                seen.add(key)
+                records.append(struct.pack("<HI", len(h), len(b)) + array.array("H", h + b).tobytes())
+                n += 1
+        print(repo, n, "new files", flush=True)
+    random.Random(8).shuffle(records)
+    shard, size, index, total = [], 0, 0, 0
+    for i, rec in enumerate(records):
+        shard.append(rec)
+        size += (len(rec) - 6) // 2
+        if size >= SHARD_TOKENS or i == len(records) - 1:
+            name = "%s-%02d.bin.xz" % (prefix, index)
+            with lzma.open(os.path.join(data, name), "wb", preset=9) as f:
+                f.writelines(shard)
+            total += size
+            print(name, round(os.path.getsize(os.path.join(data, name)) / 1e6, 1), "MB", flush=True)
+            shard, size, index = [], 0, index + 1
+    print("added", len(records), "files,", total, "tokens")
+
+
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    # prepare.py <src> <data>            builds the data set
+    # prepare.py <src> <data> <prefix>   adds more sources as <prefix>-NN.bin.xz
+    (extend if len(sys.argv) > 3 else main)(*sys.argv[1:])

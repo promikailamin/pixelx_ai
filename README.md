@@ -17,7 +17,12 @@ of the line, plus further lines while it stays sure and they belong to the same 
 Edit `train.request` and push it, or run **Train model** under Actions. A short `probe` job first
 shows what the runner can do; the `train` job then stays inside the time budget (6 h job limit).
 The model, checkpoint and `report.json` go to the release `model-latest`, every 30 minutes and at
-the end. `resume=true` continues from that checkpoint.
+the end.
+
+**Chained runs.** With `chain=true` each successful run starts the next one from its checkpoint,
+until the validation loss of three runs in a row improves by less than 0.5% (`history.json` in the
+release). To stop earlier, set `chain=false` in `train.request` on `main`, or cancel the run. A
+failed run does not start another one; push `train.request` (with `resume=true`) to go on.
 
 `report.json` measures completion on files the model never saw: how often it shows something,
 how often that is correct, and how often it gets the whole line.
@@ -35,6 +40,7 @@ ids. It does not reason about program logic. Java and layout XML only; no Kotlin
 
 ## Data
 
-Built by `pxai/fetch.sh` and `pxai/prepare.py` from the repositories in `data/sources.txt`
+Built by `pxai/fetch.sh` and `pxai/prepare.py` from the repositories in `data/sources.txt` and
+`data/sources-2.txt` (`train-more-*`, added with the same tokenizer)
 (commits in `data/commits.txt`). Comments and package lines were removed, non-ASCII characters
 replaced, then tokenized. The code stays under its original licences: see `data/licenses/`.

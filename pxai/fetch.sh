@@ -1,8 +1,8 @@
 #!/bin/sh
 # Shallow, sparse checkout of the source repositories: Java and layout XML only.
 set -e
-OUT=${1:?usage: fetch.sh <dir>}
-LIST=$(cd "$(dirname "$0")/.." && pwd)/data/sources.txt
+OUT=${1:?usage: fetch.sh <dir> [list]}
+LIST=${2:-$(cd "$(dirname "$0")/.." && pwd)/data/sources.txt}
 grep -v '^#' "$LIST" | while read -r repo licence; do
   d="$OUT/$(basename "$repo")"
   [ -d "$d" ] && continue

@@ -25,8 +25,13 @@ public final class Engine {
             "(\"(?:[^\"\\\\\n]++|\\\\.)*+\"|'(?:[^'\\\\\n]++|\\\\.)*+')|//[^\n]*+|/\\*.*?\\*/", Pattern.DOTALL);
 
     private static final int MAX_LINES = 12;
-    /** How sure (geometric mean) a further line must be: inside an open block, and outside one. */
-    private static final double INSIDE = 0.45, BEYOND = 0.75;
+    /** A "{" this many lines above the cursor counts as just opened: the suggestion may close it. */
+    private static final int FRESH = 4;
+    /**
+     * How sure (geometric mean over a line) the model must be: to show the cursor line at all, for
+     * a line that an open block still needs, and for a further line that nothing asks for.
+     */
+    private static final double FIRST = 0.6, INSIDE = 0.2, BEYOND = 0.75;
 
     private final Model model;
     private final int[] fed;
@@ -49,8 +54,8 @@ public final class Engine {
      * @param facts   "// layout name: Type id=x, ...\n" lines for the layouts the file uses, or ""
      * @param prefix  the file up to the cursor
      * @param partial if not null, gets the suggestion each time another line of it is ready
-     * @return the rest of the cursor line, and as many further lines as the model is sure of and
-     *         belong to the same piece of code; may be empty
+     * @return whole lines only: the rest of the cursor line, then further lines while a block is
+     *         still open (closed by hand if the model cannot) or the model is very sure; or ""
      */
     public synchronized String complete(String facts, String prefix, int maxTokens, float minProbability,
                                         Consumer<String> partial) {
@@ -66,7 +71,7 @@ public final class Engine {
         List<Integer> head = tok.encode(facts);
         if (head.size() > model.ctx / 2) head = head.subList(0, model.ctx / 2);
         List<Integer> body = tok.encode(prefix.substring(0, prefix.length() - heal.length()));
-        int room = model.ctx - Math.min(maxTokens, 48) - head.size() - 1;
+        int room = model.ctx - Math.min(maxTokens, 64) - head.size() - 1;
         if (body.size() > room) {
             // Cut at a line start that moves in big steps, so the cache survives typing.
             int start = (body.size() - room + 47) / 48 * 48;
@@ -91,12 +96,15 @@ public final class Engine {
         String typed = prefix.substring(Math.max(0, prefix.length() - 200));
         String start = prefix.substring(prefix.lastIndexOf('\n') + 1);      // what is on the cursor line
         int indent = indentation(start.trim().isEmpty() ? start + heal : start);
+        String scope = scope(prefix);       // from a just opened block, or else the cursor line
         StringBuilder done = new StringBuilder();       // accepted lines
         StringBuilder line = new StringBuilder();       // the line being written
         double logs = 0;
         int tokens = 0, lines = 0;
-        boolean stopped = false;
-        for (int step = 0; step < maxTokens && n < model.ctx && !cancelled; step++) {
+        // Up to maxTokens normally; an unfinished line or block may use what is left of the window.
+        for (int step = 0; n < model.ctx && !cancelled; step++) {
+            boolean owes = depth(scope + done) > 0;
+            if (step >= maxTokens && !(owes || lines == 0)) break;
             float[] logits = model.logits(states[n - 1]);
             boolean[] allowed = allowed(facts, typed + done + line, heal);
             float top = -Float.MAX_VALUE;
@@ -112,36 +120,33 @@ public final class Engine {
             for (int i = 0; i < logits.length; i++) {
                 if (allowed == null || allowed[i]) sum += Math.exp(logits[i] - top);
             }
-            if (1 / sum < minProbability) {
-                stopped = true;
-                break;
-            }
+            // The first token decides whether there is anything to say; after that the line is finished.
+            if (lines == 0 && tokens == 0 && 1 / sum < minProbability / 2) break;
             logs -= Math.log(sum);
             tokens++;
             if (best == Tokenizer.NEWLINE) {
                 if (!heal.isEmpty()) break;
                 double sure = Math.exp(logs / tokens);
-                if (lines > 0) {
-                    String text = line.toString();
-                    int depth = depth(start + done);
-                    int after = depth(start + done + "\n" + text);
-                    // Right after "{" the first body line is the suggestion, not an extra.
-                    double need = done.toString().trim().isEmpty() ? 0.3 : depth > 0 ? INSIDE : BEYOND;
-                    if (text.trim().isEmpty() || indentation(text) < indent || after < 0 || sure < need
+                String text = line.toString();
+                if (lines == 0) {
+                    // Nothing on this line to go by means it has to be surer still.
+                    if (sure < (start.trim().isEmpty() && !owes ? BEYOND : FIRST) && !text.isEmpty()) return "";
+                    done.append(text);
+                } else {
+                    int after = depth(scope + done + "\n" + text);
+                    if (text.trim().isEmpty() || after < 0 || sure < (owes ? INSIDE : BEYOND)
+                            || !text.trim().startsWith("}") && indentation(text) < indent
                             || repeats(done, text)) {
-                        line.setLength(0);
                         break;
                     }
                     done.append('\n').append(text);
-                } else {
-                    // On an empty line there is nothing to anchor the guess, so ask for more.
-                    if (start.trim().isEmpty() && sure < 0.6) return "";
-                    done.append(line);
                 }
                 line.setLength(0);
                 lines++;
-                if (partial != null && !cancelled && done.length() > 0) partial.accept(done.toString());
-                if (lines >= MAX_LINES || closed(start + done, lines)) break;
+                if (partial != null && !cancelled && done.length() > 0) partial.accept(done + closers(scope, done));
+                String end = done.toString().trim();
+                boolean closed = depth(scope + done) <= 0 && (end.endsWith("}") || end.endsWith("});"));
+                if (closed || lines >= MAX_LINES && depth(scope + done) <= 0 || lines >= MAX_LINES * 2) break;
                 logs = 0;
                 tokens = 0;
                 feed(best, n++);
@@ -156,12 +161,62 @@ public final class Engine {
             line.append(text);
             feed(best, n++);
         }
-        // The cursor line may end where the model got unsure; a further line only counts whole.
-        if (lines == 0) {
-            if (start.trim().isEmpty() && (tokens == 0 || Math.exp(logs / tokens) < 0.6)) return "";
-            return line.toString();
+        // Half a line is never shown.
+        return lines == 0 ? "" : done + closers(scope, done);
+    }
+
+    /** The end of the prefix that holds the blocks the suggestion is responsible for. */
+    static String scope(String prefix) {
+        String[] lines = prefix.split("\n", -1);
+        int last = lines.length - 1;
+        StringBuilder scope = new StringBuilder(lines[last]);
+        for (int i = last - 1; i >= Math.max(0, last - FRESH); i--) {
+            String with = lines[i] + "\n" + scope;
+            // Take a line only if it opens the block the cursor is in.
+            if (lines[i].trim().endsWith("{") && depth(with) == depth(scope.toString()) + 1) return with;
+            if (lines[i].trim().endsWith("}")) break;
+            scope.insert(0, lines[i] + "\n");
         }
-        return done.toString();
+        return lines[last];
+    }
+
+    /** The lines that close what the suggestion itself opened and did not close. */
+    static String closers(String scope, CharSequence done) {
+        String code = scope + done;
+        List<int[]> open = new ArrayList<>();       // {character, position}
+        char quote = 0;
+        for (int i = 0; i < code.length(); i++) {
+            char c = code.charAt(i);
+            if (quote != 0) {
+                if (c == '\\') i++;
+                else if (c == quote || c == '\n') quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '{' || c == '(') {
+                open.add(new int[]{c, i});
+            } else if ((c == '}' || c == ')') && !open.isEmpty()) {
+                open.remove(open.size() - 1);
+            }
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = open.size() - 1; i >= 0 && open.get(i)[1] >= scope.length(); i--) {
+            int at = open.get(i)[1];
+            if (open.get(i)[0] == '(') {
+                out.append(')');
+                continue;
+            }
+            int lineStart = code.lastIndexOf('\n', at) + 1;
+            out.append('\n').append(code, lineStart, lineStart + indentation(code.substring(lineStart))).append('}');
+            // A block opened inside a call, as in "setListener(new Listener() {", ends it too.
+            boolean call = false;
+            while (i > 0 && open.get(i - 1)[0] == '(' && open.get(i - 1)[1] >= lineStart) {
+                out.append(')');
+                call = true;
+                i--;
+            }
+            if (call) out.append(';');
+        }
+        return out.toString();
     }
 
     /** A small model can fall into writing the same statement again and again. */
@@ -170,12 +225,6 @@ public final class Engine {
         if (line.length() < 4 || line.equals("});")) return false;
         for (String before : done.toString().split("\n")) if (before.trim().equals(line)) return true;
         return false;
-    }
-
-    /** The statement or block the suggestion belongs to has ended. */
-    private static boolean closed(String code, int lines) {
-        String end = code.trim();
-        return lines > 1 && depth(code) == 0 && (end.endsWith("}") || end.endsWith("});"));
     }
 
     /** Brackets opened minus brackets closed, ignoring those in strings and characters. */
