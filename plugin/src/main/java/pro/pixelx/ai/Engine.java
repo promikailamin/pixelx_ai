@@ -20,6 +20,9 @@ public final class Engine {
     private static final Pattern ID = Pattern.compile("\\bid=(\\w+)");
     private static final Pattern LAYOUT = Pattern.compile("(?m)^// layout (\\w+):");
 
+    private static final Pattern COMMENTS = Pattern.compile(
+            "(\"(?:[^\"\\\\\n]++|\\\\.)*+\"|'(?:[^'\\\\\n]++|\\\\.)*+')|//[^\n]*+|/\\*.*?\\*/", Pattern.DOTALL);
+
     private final Model model;
     private final int[] fed;
     private final float[][] states;
@@ -46,7 +49,8 @@ public final class Engine {
         cancelled = false;
         Tokenizer tok = model.tokenizer;
         maxTokens = Math.max(1, Math.min(maxTokens, model.ctx / 4));
-        prefix = Tokenizer.clean(prefix.length() > 6000 ? prefix.substring(prefix.length() - 6000) : prefix);
+        prefix = asTrained(Tokenizer.clean(prefix));
+        if (prefix.length() > 6000) prefix = prefix.substring(prefix.length() - 6000);
         facts = Tokenizer.clean(facts);
         // The last word may be unfinished: take it back and make the model write it again.
         Matcher m = HEAL.matcher(prefix);
@@ -105,6 +109,26 @@ public final class Engine {
             feed(best, n++);
         }
         return added.toString();
+    }
+
+    /** The training data has no comments, package lines or runs of blank lines (pxai/prepare.py). */
+    static String asTrained(String code) {
+        Matcher m = COMMENTS.matcher(code);
+        StringBuffer plain = new StringBuffer();
+        while (m.find()) {
+            m.appendReplacement(plain, m.group(1) == null ? "" : Matcher.quoteReplacement(m.group(1)));
+        }
+        m.appendTail(plain);
+        String[] lines = plain.toString().split("\n", -1);
+        StringBuilder out = new StringBuilder();
+        boolean blank = true;
+        for (int i = 0; i < lines.length - 1; i++) {
+            String line = lines[i].replaceAll("\\s+$", "");
+            if (line.startsWith("package ") || line.isEmpty() && blank) continue;
+            blank = line.isEmpty();
+            out.append(line).append('\n');
+        }
+        return out.append(lines[lines.length - 1]).toString();
     }
 
     private void feed(int token, int pos) {

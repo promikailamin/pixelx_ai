@@ -27,6 +27,10 @@ public final class ParityCheck {
         }
         System.out.println("tokenizer and " + logits.length + " logits agree over " + ids.size() + " tokens");
 
+        String raw = "package a;\n\n\n// note\nString u = \"http://x\"; /* c\nc */\nint a = 1; // one\nfoo(";
+        String clean = "String u = \"http://x\";\nint a = 1;\nfoo(";
+        if (!Engine.asTrained(raw).equals(clean)) fail("preprocessing: " + Engine.asTrained(raw));
+
         Engine engine = new Engine(new FileInputStream(args[0]));
         String facts = "// layout activity_main: TextView id=title, Button id=save\n";
         String head = "public class MainActivity extends Activity {\n    protected void onCreate(Bundle b) {\n"
