@@ -37,7 +37,11 @@ static int32_t dot_plain(const int8_t *a, const int8_t *b, int n) {
 }
 
 #ifdef __aarch64__
+#ifdef __clang__                            /* the NDK */
 __attribute__((target("dotprod")))
+#else                                       /* gcc, in the CI check on ARM */
+__attribute__((target("+dotprod")))
+#endif
 static void rows_dotprod(const Matrix *m, const int8_t *x, float factor, float *y) {
     for (int r = 0; r < m->rows; r++) {
         const int8_t *row = m->q + (size_t) r * m->cols;
