@@ -9,6 +9,8 @@ import torch.nn.functional as F
 PRESETS = {
     "small": dict(vocab=4096, dim=192, layers=6, heads=6, ff=512, ctx=256),
     "medium": dict(vocab=4096, dim=256, layers=6, heads=8, ff=640, ctx=256),
+    # ~28M parameters, for the multi-language data of data2/. Never chosen by "auto".
+    "large": dict(vocab=8192, dim=448, layers=10, heads=7, ff=1216, ctx=384),
 }
 
 

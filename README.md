@@ -38,6 +38,14 @@ install over each other.
 A 3-6 million parameter model learns common Android idioms, names already in view and layout
 ids. It does not reason about program logic. Java and layout XML only; no Kotlin yet.
 
+## The large model (~28M)
+
+`data2/` is a code-only mix of Java, Kotlin, XML, C/C++, build files and `config.json` (about 150M tokens),
+built by `pxai/fetch2.sh` and `pxai/prepare2.py` from `data2/sources.txt`. Comments, licence text, documents
+and string resources are left out; licences are in `data2/licenses/`. Each record starts with a file-type
+line (`//:java`, `//:kt`, `//:xml`, `//:cpp`, `//:build`, `//:json`). It is trained with `size=large` and
+released as `model-large`. The phone runner is too slow for it until a native one is written.
+
 ## Data
 
 Built by `pxai/fetch.sh` and `pxai/prepare.py` from the repositories in `data/sources.txt` and

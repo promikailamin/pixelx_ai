@@ -25,6 +25,9 @@ from tokenizer import BOS, Tokenizer
 
 NEWLINE = 10
 BATCH = 32
+AUTO = ("small", "medium")
+# The large model is trained over many runs: one learning-rate curve over all of them.
+LARGE_TOKENS = 800_000_000
 
 
 def load(paths):
@@ -47,11 +50,12 @@ class Batches:
         self.records, self.ctx = records, ctx
         self.rng = np.random.default_rng(seed)
         # Long files are seen more often; files that show layout ids five times more.
-        w = np.array([len(b) * (5 if len(h) else 1) for h, b in records], dtype=np.float64)
+        w = np.array([len(b) * (5 if len(h) > 12 else 1) for h, b in records], dtype=np.float64)
         self.total = np.cumsum(w / w.sum())
         self.starts = [np.concatenate(([0], np.flatnonzero(b[:-1] == NEWLINE) + 1)) for _, b in records]
 
-    def __call__(self, batch=BATCH):
+    def __call__(self, batch=None):
+        batch = batch or BATCH
         x = np.zeros((batch, self.ctx + 1), dtype=np.int64)
         y = np.full((batch, self.ctx + 1), -100, dtype=np.int64)
         picks = np.searchsorted(self.total, self.rng.random(batch))
@@ -107,7 +111,7 @@ def speed(preset, bf16, steps=12, seconds=45):
     return BATCH * ctx * done / (time.time() - start), model.count()
 
 
-def probe(hours, presets=tuple(PRESETS)):
+def probe(hours, presets=AUTO):
     info = machine()
     print("machine", json.dumps(info), flush=True)
     # Without hardware support bfloat16 is emulated and many times slower: don't even try it.
@@ -121,7 +125,7 @@ def probe(hours, presets=tuple(PRESETS)):
                   f"-> {tps * hours * 3600 / 1e6:.0f}M tokens in {hours} h", flush=True)
     # The larger model only if it still reads the data set about 1.3 times.
     preset = presets[0]
-    if "medium" in presets and max(v for (p, _), v in results.items() if p == "medium") * hours * 3600 >= 110e6:
+    if len(presets) > 1 and "medium" in presets and max(v for (p, _), v in results.items() if p == "medium") * hours * 3600 >= 110e6:
         preset = "medium"
     bf16 = results.get((preset, True), 0) > results[(preset, False)] * 1.05
     # Half the "cpus" of a runner are second threads of a core; using them can cost speed.
@@ -158,10 +162,11 @@ def main():
 
     state = torch.load(a.resume, map_location="cpu") if a.resume and os.path.exists(a.resume) else None
     if a.probe:
-        probe(a.hours)
+        probe(a.hours, AUTO if a.size == "auto" else (a.size,))
         return
     # A checkpoint fixes the size, so only that one is measured.
-    sizes = tuple(n for n, c in PRESETS.items() if state and c == state["config"]) or tuple(PRESETS)
+    sizes = tuple(n for n, c in PRESETS.items() if state and c == state["config"])
+    sizes = sizes or (AUTO if a.size == "auto" else (a.size,))
     preset, bf16 = probe(a.hours, sizes)
     data, out = Path(a.data), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -175,14 +180,16 @@ def main():
     done_tokens = 0
     decay = [p for p in model.parameters() if p.dim() > 1]
     rest = [p for p in model.parameters() if p.dim() <= 1]
-    peak = 3e-3 if config["dim"] <= 192 else 2.2e-3
+    large = config["dim"] >= 384
+    peak = 1.5e-3 if large else 3e-3 if config["dim"] <= 192 else 2.2e-3
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": rest, "weight_decay": 0.0}],
                             lr=peak, betas=(0.9, 0.95), fused=True)
     if state:
         model.load_state_dict(state["model"])
         opt.load_state_dict(state["opt"])
         done_tokens = state["tokens"]
-        peak *= 0.5
+        if not large:
+            peak *= 0.5
         print("resumed after", done_tokens, "tokens", flush=True)
     print("model", config, f"{model.count() / 1e6:.2f}M parameters", flush=True)
 
@@ -202,15 +209,20 @@ def main():
         report = dict(machine=machine(), config=config, parameters=model.count(), tokens=done_tokens,
                       val_loss_int8=round(val_loss, 4), model_bytes=(out / "pixelx-ai.bin").stat().st_size)
         if with_score:
-            report["completion"] = score(quantized, tok, val)
+            report["completion"] = score(quantized, tok, val, count=100 if large else 300)
         (out / "report.json").write_text(json.dumps(report, indent=1))
         print("report", json.dumps(report), flush=True)
         publish([out / "pixelx-ai.bin", out / "checkpoint.pt", out / "report.json"])
         model.train()
 
     while (elapsed := time.time() - start) < budget:
-        warm = min(1.0, (step + 1) / 300)
-        lr = peak * warm * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * elapsed / budget)))
+        if large:
+            warm = min(1.0, (done_tokens + BATCH * config["ctx"]) / 4e6)
+            curve = 0.5 * (1 + math.cos(math.pi * min(done_tokens / LARGE_TOKENS, 1.0)))
+            lr = peak * warm * max(0.1, curve)
+        else:
+            warm = min(1.0, (step + 1) / 300)
+            lr = peak * warm * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * elapsed / budget)))
         for g in opt.param_groups:
             g["lr"] = lr
         x, y = batches()
@@ -222,7 +234,7 @@ def main():
         step += 1
         done_tokens += x.numel()
         running = loss.item() if running is None else 0.98 * running + 0.02 * loss.item()
-        if step % 100 == 0 or step == 10:
+        if step % (20 if large else 100) == 0 or step == 10:
             print(f"step {step} loss {running:.3f} lr {lr:.2e} tokens {done_tokens / 1e6:.1f}M "
                   f"{step * x.numel() / elapsed:.0f} tok/s {elapsed / 3600:.2f} h", flush=True)
         if time.time() - last_save > 1800:
