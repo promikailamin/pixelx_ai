@@ -87,36 +87,43 @@ def loss_of(model, x, y, bf16):
     return F.cross_entropy(logits.float().flatten(0, 1), y.flatten())
 
 
-def speed(preset, bf16, steps=12):
-    """Training tokens per second of one preset."""
+def speed(preset, bf16, steps=12, seconds=45):
+    """Training tokens per second of one preset, from a few steps or a fixed time, whichever ends first."""
     model = Model(PRESETS[preset])
     opt = torch.optim.AdamW(model.parameters(), 1e-3, fused=True)
     ctx = model.config["ctx"]
     x = torch.randint(128, 4096, (BATCH, ctx))
-    start = None
-    for i in range(steps + 3):
-        if i == 3:
-            start = time.time()
+    start, done = None, 0
+    for i in range(steps + 1):              # the first step only warms up
         loss_of(model, x, x, bf16).backward()
         opt.step()
         opt.zero_grad(set_to_none=True)
-    return BATCH * ctx * steps / (time.time() - start), model.count()
+        if i == 0:
+            start = time.time()
+        else:
+            done += 1
+            if time.time() - start > seconds:
+                break
+    return BATCH * ctx * done / (time.time() - start), model.count()
 
 
-def probe(hours):
-    print("machine", json.dumps(machine()), flush=True)
+def probe(hours, presets=tuple(PRESETS)):
+    info = machine()
+    print("machine", json.dumps(info), flush=True)
+    # Without hardware support bfloat16 is emulated and many times slower: don't even try it.
+    fast_bf16 = any(f in info.get("flags", []) for f in ("avx512_bf16", "amx_bf16"))
     results = {}
-    for preset in PRESETS:
-        for bf16 in (False, True):
+    for preset in presets:
+        for bf16 in (False, True) if fast_bf16 else (False,):
             tps, params = speed(preset, bf16)
             results[(preset, bf16)] = tps
             print(f"{preset:7s} bf16={bf16!s:5s} {params / 1e6:.2f}M params {tps:7.0f} tokens/s "
                   f"-> {tps * hours * 3600 / 1e6:.0f}M tokens in {hours} h", flush=True)
     # The larger model only if it still reads the data set about 1.3 times.
-    preset = "small"
-    if max(results[("medium", b)] for b in (False, True)) * hours * 3600 >= 110e6:
+    preset = presets[0]
+    if "medium" in presets and max(v for (p, _), v in results.items() if p == "medium") * hours * 3600 >= 110e6:
         preset = "medium"
-    bf16 = results[(preset, True)] > results[(preset, False)] * 1.05
+    bf16 = results.get((preset, True), 0) > results[(preset, False)] * 1.05
     # Half the "cpus" of a runner are second threads of a core; using them can cost speed.
     all_threads = torch.get_num_threads()
     half = max(1, all_threads // 2)
@@ -149,9 +156,13 @@ def main():
     torch.set_num_threads(os.cpu_count())
     torch.manual_seed(1)
 
-    preset, bf16 = probe(a.hours)
+    state = torch.load(a.resume, map_location="cpu") if a.resume and os.path.exists(a.resume) else None
     if a.probe:
+        probe(a.hours)
         return
+    # A checkpoint fixes the size, so only that one is measured.
+    sizes = tuple(n for n, c in PRESETS.items() if state and c == state["config"]) or tuple(PRESETS)
+    preset, bf16 = probe(a.hours, sizes)
     data, out = Path(a.data), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     tok = Tokenizer.load(data / "tokenizer.json")
@@ -159,7 +170,6 @@ def main():
     train = load(sorted(data.glob("train-*.bin.xz")))
     print("files", len(train), "tokens", sum(len(h) + len(b) for h, b in train), flush=True)
 
-    state = torch.load(a.resume, map_location="cpu") if a.resume and os.path.exists(a.resume) else None
     config = state["config"] if state else PRESETS[preset if a.size == "auto" else a.size]
     model = Model(config)
     done_tokens = 0
@@ -179,7 +189,7 @@ def main():
     batches = Batches(train, config["ctx"], seed=done_tokens % 100003 + 1)
     check = Batches(val, config["ctx"], seed=2)
     fixed = [check() for _ in range(8)]
-    budget = a.hours * 3600 - 600  # the rest is for scoring and export
+    budget = a.hours * 3600 - 600 - (time.time() - began)  # the rest is for scoring and export
     start, step, running, last_save = time.time(), 0, None, time.time()
 
     def save(with_score):
