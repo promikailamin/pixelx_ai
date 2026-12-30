@@ -86,7 +86,11 @@ def machine():
 
 
 def loss_of(model, x, y, bf16):
-    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+    if x.is_cuda:                           # T4: half precision, not bfloat16
+        context = torch.autocast("cuda", dtype=torch.float16)
+    else:
+        context = torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16)
+    with context:
         logits = model(x)
     return F.cross_entropy(logits.float().flatten(0, 1), y.flatten())
 
@@ -167,7 +171,14 @@ def main():
     # A checkpoint fixes the size, so only that one is measured.
     sizes = tuple(n for n, c in PRESETS.items() if state and c == state["config"])
     sizes = sizes or (AUTO if a.size == "auto" else (a.size,))
-    preset, bf16 = probe(a.hours, sizes)
+    gpu = torch.cuda.is_available()
+    if gpu:
+        preset, bf16 = sizes[0], False
+        print("GPU", torch.cuda.get_device_name(0), flush=True)
+    else:
+        preset, bf16 = probe(a.hours, sizes)
+    device = "cuda" if gpu else "cpu"
+    step_size = BATCH * 2 if gpu else BATCH
     data, out = Path(a.data), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     tok = Tokenizer.load(data / "tokenizer.json")
@@ -176,7 +187,7 @@ def main():
     print("files", len(train), "tokens", sum(len(h) + len(b) for h, b in train), flush=True)
 
     config = state["config"] if state else PRESETS[preset if a.size == "auto" else a.size]
-    model = Model(config)
+    model = Model(config).to(device)
     done_tokens = 0
     decay = [p for p in model.parameters() if p.dim() > 1]
     rest = [p for p in model.parameters() if p.dim() <= 1]
@@ -195,7 +206,8 @@ def main():
 
     batches = Batches(train, config["ctx"], seed=done_tokens % 100003 + 1)
     check = Batches(val, config["ctx"], seed=2)
-    fixed = [check() for _ in range(8)]
+    fixed = [check() for _ in range(8)]          # stays on the CPU, with the int8 copy
+    scaler = torch.amp.GradScaler("cuda", enabled=gpu)
     budget = a.hours * 3600 - 600 - (time.time() - began)  # the rest is for scoring and export
     start, step, running, last_save = time.time(), 0, None, time.time()
 
@@ -217,7 +229,7 @@ def main():
 
     while (elapsed := time.time() - start) < budget:
         if large:
-            warm = min(1.0, (done_tokens + BATCH * config["ctx"]) / 4e6)
+            warm = min(1.0, (done_tokens + step_size * config["ctx"]) / 4e6)
             curve = 0.5 * (1 + math.cos(math.pi * min(done_tokens / LARGE_TOKENS, 1.0)))
             lr = peak * warm * max(0.1, curve)
         else:
@@ -225,11 +237,13 @@ def main():
             lr = peak * warm * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * elapsed / budget)))
         for g in opt.param_groups:
             g["lr"] = lr
-        x, y = batches()
+        x, y = (t.to(device) for t in batches(step_size))
         loss = loss_of(model, x, y, bf16)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         opt.zero_grad(set_to_none=True)
         step += 1
         done_tokens += x.numel()
