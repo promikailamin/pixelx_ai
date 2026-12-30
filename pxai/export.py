@@ -13,7 +13,7 @@ from tokenizer import Tokenizer
 
 
 def matrix(f, t):
-    a = t.detach().float().numpy()
+    a = t.detach().cpu().float().numpy()
     scale = np.maximum(np.abs(a).max(axis=1), 1e-8) / 127.0
     q = np.clip(np.rint(a / scale[:, None]), -127, 127).astype(np.int8)
     f.write(struct.pack("<ii", *a.shape))
@@ -23,14 +23,14 @@ def matrix(f, t):
 
 
 def vector(f, t):
-    f.write(t.detach().float().numpy().astype("<f4").tobytes())
+    f.write(t.detach().cpu().float().numpy().astype("<f4").tobytes())
 
 
 def export(model, tok, path):
     """Returns a copy of the model with exactly the weights that were written."""
     c = model.config
     quantized = Model(c)
-    quantized.load_state_dict(model.state_dict())
+    quantized.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
     with open(path, "wb") as f, torch.no_grad():
         f.write(b"PXAI")
         f.write(struct.pack("<7i", 1, c["vocab"], c["dim"], c["layers"], c["heads"], c["ff"], c["ctx"]))
