@@ -3,7 +3,7 @@ name: Build PixelX AI plugin
 on:
   workflow_dispatch:
   workflow_run:
-    workflows: [Train model]
+    workflows: [Train model, Train on Kaggle GPU]
     types: [completed]
   push:
     branches: [main]
@@ -14,7 +14,32 @@ permissions:
   contents: write
 
 jobs:
+  # The C runner on real ARM hardware, with the trained model, against PyTorch.
+  native:
+    runs-on: ubuntu-24.04-arm
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Compare with PyTorch
+        run: |
+          pip install -q numpy torch
+          gh release download model-context -p checkpoint.pt
+          gcc -O3 -ffast-math -shared -fPIC -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+              plugin/src/main/cpp/pxai.c -o libpxai.so -lm
+          python tests/parity.py data2/tokenizer.json parity checkpoint.pt
+          javac -d parity/classes plugin/src/main/java/pro/pixelx/ai/*.java tests/ParityCheck.java
+          java -Djava.library.path=. -cp parity/classes pro.pixelx.ai.ParityCheck parity/model.bin parity
+
   build:
+    needs: native
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -39,7 +64,7 @@ jobs:
       - name: Fetch the trained model
         id: model
         run: |
-          if gh release download model-latest -p pixelx-ai.bin -D plugin/src/main/assets; then
+          if gh release download model-context -p pixelx-ai.bin -D plugin/src/main/assets; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::No trained model yet, so no plugin APK."

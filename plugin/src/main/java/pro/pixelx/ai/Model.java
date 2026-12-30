@@ -22,6 +22,7 @@ final class Model {
     private final float[][] cos, sin;
     private final float[][][] keys, values; // [layer][position]
     private final int head;
+    private long nativeModel;               // 0: computed in Java
 
     Model(InputStream stream) throws IOException {
         DataInputStream in = new DataInputStream(new BufferedInputStream(stream, 1 << 16));
@@ -44,7 +45,11 @@ final class Model {
             pair[1] = m.getShort() & 0xffff;
         }
         tokenizer = new Tokenizer(merges);
-        emb = matrix(in);
+        if (Native.LOADED) {
+            nativeModel = Native.create(vocab, dim, layers, heads, ff, ctx);
+            if (nativeModel == 0) throw new IOException("Not enough memory for the model");
+        }
+        emb = matrix(in, -1);
         qkv = new float[layers][][];
         out = new float[layers][][];
         gate = new float[layers][][];
@@ -53,15 +58,15 @@ final class Model {
         norm1 = new float[layers][];
         norm2 = new float[layers][];
         for (int i = 0; i < layers; i++) {
-            norm1[i] = vector(in, dim);
-            qkv[i] = matrix(in);
-            out[i] = matrix(in);
-            norm2[i] = vector(in, dim);
-            gate[i] = matrix(in);
-            up[i] = matrix(in);
-            down[i] = matrix(in);
+            norm1[i] = norm(in, i * 2);
+            qkv[i] = matrix(in, i * 5);
+            out[i] = matrix(in, i * 5 + 1);
+            norm2[i] = norm(in, i * 2 + 1);
+            gate[i] = matrix(in, i * 5 + 2);
+            up[i] = matrix(in, i * 5 + 3);
+            down[i] = matrix(in, i * 5 + 4);
         }
-        norm = vector(in, dim);
+        norm = norm(in, -1);
         cos = new float[ctx][head / 2];
         sin = new float[ctx][head / 2];
         for (int p = 0; p < ctx; p++) {
@@ -71,8 +76,8 @@ final class Model {
                 sin[p][i] = (float) Math.sin(angle);
             }
         }
-        keys = new float[layers][ctx][dim];
-        values = new float[layers][ctx][dim];
+        keys = nativeModel != 0 ? null : new float[layers][ctx][dim];
+        values = nativeModel != 0 ? null : new float[layers][ctx][dim];
     }
 
     private static int readInt(DataInputStream in) throws IOException {
@@ -92,9 +97,22 @@ final class Model {
         return v;
     }
 
-    private static float[][] matrix(DataInputStream in) throws IOException {
+    private float[] norm(DataInputStream in, int which) throws IOException {
+        float[] weight = vector(in, dim);
+        if (nativeModel != 0) Native.norm(nativeModel, which, weight);
+        return weight;
+    }
+
+    /** @return the weights as floats, or null when the C runner keeps them as they are */
+    private float[][] matrix(DataInputStream in, int which) throws IOException {
         int rows = readInt(in), cols = readInt(in);
         float[] scale = vector(in, rows);
+        if (nativeModel != 0) {
+            byte[] all = new byte[rows * cols];
+            in.readFully(all);
+            Native.matrix(nativeModel, which, rows, cols, scale, all);
+            return null;
+        }
         float[][] m = new float[rows][cols];
         byte[] row = new byte[cols];
         for (int r = 0; r < rows; r++) {
@@ -142,6 +160,7 @@ final class Model {
 
     /** Feeds the token at this position; all earlier positions must have been fed. */
     float[] step(int token, int pos) {
+        if (nativeModel != 0) return Native.step(nativeModel, token, pos);
         float[] x = emb[token].clone();
         float[] query = new float[head];
         for (int l = 0; l < layers; l++) {
@@ -181,8 +200,15 @@ final class Model {
         return x;
     }
 
+    /** Frees the C runner's memory; the model cannot be used afterwards. */
+    void close() {
+        if (nativeModel != 0) Native.free(nativeModel);
+        nativeModel = 0;
+    }
+
     /** Scores of all tokens after the step that returned this state. */
     float[] logits(float[] state) {
+        if (nativeModel != 0) return Native.logits(nativeModel, state);
         return times(emb, normalize(state, norm));
     }
 }

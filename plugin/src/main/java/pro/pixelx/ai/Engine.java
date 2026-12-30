@@ -14,7 +14,8 @@ import java.util.regex.Pattern;
 /**
  * The whole public face of the plugin; PixelX calls it by reflection, so keep the signatures:
  * {@code new Engine(InputStream)},
- * {@code complete(facts, prefix, maxTokens, minProbability, partial)}, {@code cancel()}.
+ * {@code complete(facts, prefix, maxTokens, minProbability, partial)},
+ * {@code fix(facts, prefix, brokenLine, count)}, {@code cancel()}, {@code close()}.
  */
 public final class Engine {
     private static final Pattern HEAL = Pattern.compile("(?:[A-Z]?[a-z]+|[A-Z]+| +)$");
@@ -51,7 +52,8 @@ public final class Engine {
     }
 
     /**
-     * @param facts   "// layout name: Type id=x, ...\n" lines for the layouts the file uses, or ""
+     * @param facts   what the file can use, as in training: "// layout name: Type id=x, ...\n" lines,
+     *                then "// class Name: Type field, Ret method(T a)\n" lines; or ""
      * @param prefix  the file up to the cursor
      * @param partial if not null, gets the suggestion each time another line of it is ready
      * @return whole lines only: the rest of the cursor line, then further lines while a block is
@@ -64,12 +66,11 @@ public final class Engine {
         maxTokens = Math.max(1, Math.min(maxTokens, model.ctx * 3 / 8));
         prefix = asTrained(Tokenizer.clean(prefix));
         if (prefix.length() > 6000) prefix = prefix.substring(prefix.length() - 6000);
-        facts = Tokenizer.clean(facts);
+        facts = typed(facts);
         // The last word may be unfinished: take it back and make the model write it again.
         Matcher m = HEAL.matcher(prefix);
         String heal = m.find() ? m.group() : "";
-        List<Integer> head = tok.encode(facts);
-        if (head.size() > model.ctx / 2) head = head.subList(0, model.ctx / 2);
+        List<Integer> head = head(facts);
         List<Integer> body = tok.encode(prefix.substring(0, prefix.length() - heal.length()));
         int room = model.ctx - Math.min(maxTokens, 64) - head.size() - 1;
         if (body.size() > room) {
@@ -79,19 +80,8 @@ public final class Engine {
             if (start >= body.size()) start = body.size() - room;
             body = body.subList(start, body.size());
         }
-        int[] ids = new int[1 + head.size() + body.size()];
-        int n = 0;
-        ids[n++] = Tokenizer.BOS;
-        for (int id : head) ids[n++] = id;
-        for (int id : body) ids[n++] = id;
-
-        int same = 0;
-        while (same < cached && same < n && fed[same] == ids[same]) same++;
-        cached = same;
-        for (int p = same; p < n; p++) {
-            if (cancelled) return "";
-            feed(ids[p], p);
-        }
+        int n = read(head, body);
+        if (n < 0) return "";
 
         String typed = prefix.substring(Math.max(0, prefix.length() - 200));
         String start = prefix.substring(prefix.lastIndexOf('\n') + 1);      // what is on the cursor line
@@ -128,6 +118,7 @@ public final class Engine {
                 if (!heal.isEmpty()) break;
                 double sure = Math.exp(logs / tokens);
                 String text = line.toString();
+                if (text.trim().startsWith("//")) break;        // a marker of repair examples
                 if (lines == 0) {
                     // Nothing on this line to go by means it has to be surer still.
                     if (sure < (start.trim().isEmpty() && !owes ? BEYOND : FIRST) && !text.isEmpty()) return "";
@@ -163,6 +154,99 @@ public final class Engine {
         }
         // Half a line is never shown.
         return lines == 0 ? "" : done + closers(scope, done);
+    }
+
+    /**
+     * Writes a broken line again. The checker of the editor decides which candidate, if any, is
+     * right: the model is only asked for likely ones.
+     *
+     * @param prefix the file up to the broken line, ending in a newline
+     * @param broken the line the editor marks, without its newline
+     * @return up to count different lines, the likeliest first; none of them equals the broken one
+     */
+    public synchronized String[] fix(String facts, String prefix, String broken, int count) {
+        cancelled = false;
+        Tokenizer tok = model.tokenizer;
+        prefix = asTrained(Tokenizer.clean(prefix));
+        if (prefix.length() > 1800) prefix = prefix.substring(prefix.length() - 1800);
+        broken = Tokenizer.clean(broken);
+        List<Integer> head = head(typed(facts));
+        List<Integer> body = tok.encode(prefix + "//?" + broken + "\n");
+        int room = model.ctx - 72 - head.size() - 1;
+        if (body.size() > room) body = body.subList(body.size() - room, body.size());
+        int start = read(head, body);
+        Set<String> found = new LinkedHashSet<>();
+        if (start < 0) return new String[0];
+
+        // Greedy first; then again, taking the second choice where the model was least sure.
+        List<double[]> doubts = new ArrayList<>();          // {margin, step, token}
+        for (int attempt = 0; found.size() < count && attempt <= count * 2 && !cancelled; attempt++) {
+            double[] other = null;
+            if (attempt > 0) {
+                if (attempt > doubts.size()) break;
+                other = doubts.get(attempt - 1);
+            }
+            StringBuilder line = new StringBuilder();
+            int n = start;
+            boolean whole = false;
+            for (int step = 0; step < 64 && n < model.ctx && !cancelled; step++) {
+                float[] logits = model.logits(states[n - 1]);
+                int best = 1, next = -1;
+                for (int i = 2; i < logits.length; i++) {
+                    if (logits[i] > logits[best]) {
+                        next = best;
+                        best = i;
+                    } else if (next < 0 || logits[i] > logits[next]) {
+                        next = i;
+                    }
+                }
+                if (attempt == 0) doubts.add(new double[]{logits[best] - logits[next], step, next});
+                if (other != null && other[1] == step) best = (int) other[2];
+                if (best == Tokenizer.NEWLINE) {
+                    whole = true;
+                    break;
+                }
+                line.append(tok.text[best]);
+                feed(best, n++);
+            }
+            if (attempt == 0) doubts.sort((a, b) -> Double.compare(a[0], b[0]));
+            String text = line.toString();
+            if (whole && !text.trim().isEmpty() && !text.equals(broken)) found.add(text);
+        }
+        return found.toArray(new String[0]);
+    }
+
+    /** Frees the model's memory; the engine cannot be used afterwards. */
+    public synchronized void close() {
+        model.close();
+    }
+
+    /** Every file starts with its type in training; Java is assumed when the caller names none. */
+    private static String typed(String facts) {
+        facts = Tokenizer.clean(facts);
+        return facts.startsWith("//:") ? facts : "//:java\n" + facts;
+    }
+
+    private List<Integer> head(String facts) {
+        List<Integer> head = model.tokenizer.encode(facts);
+        return head.size() > model.ctx / 2 ? head.subList(0, model.ctx / 2) : head;
+    }
+
+    /** Feeds what is not already in the cache; returns the number of tokens, or -1 when cancelled. */
+    private int read(List<Integer> head, List<Integer> body) {
+        int[] ids = new int[1 + head.size() + body.size()];
+        int n = 0;
+        ids[n++] = Tokenizer.BOS;
+        for (int id : head) ids[n++] = id;
+        for (int id : body) ids[n++] = id;
+        int same = 0;
+        while (same < cached && same < n && fed[same] == ids[same]) same++;
+        cached = same;
+        for (int p = same; p < n; p++) {
+            if (cancelled) return -1;
+            feed(ids[p], p);
+        }
+        return n;
     }
 
     /** The end of the prefix that holds the blocks the suggestion is responsible for. */

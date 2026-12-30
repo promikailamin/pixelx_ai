@@ -21,7 +21,19 @@ public final class ParityCheck {
         for (int p = 0; p < ids.size(); p++) state = model.step(ids.get(p), p);
         float[] logits = model.logits(state);
         String[] expected = want[1].split(" ");
-        for (int i = 0; i < expected.length; i++) {
+        if (Native.LOADED) {            // activations are int8 there: close, not equal
+            int mine = 0, theirs = 0;
+            double error = 0, size = 0;
+            for (int i = 0; i < expected.length; i++) {
+                float e = Float.parseFloat(expected[i]);
+                if (logits[i] > logits[mine]) mine = i;
+                if (e > Float.parseFloat(expected[theirs])) theirs = i;
+                error += Math.abs(e - logits[i]);
+                size += Math.abs(e);
+            }
+            if (mine != theirs || error > 0.1 * size) fail("native: token " + mine + "/" + theirs + ", error " + error / size);
+            System.out.printf("native: same next token, logits off by %.1f%%%n", 100 * error / size);
+        } else for (int i = 0; i < expected.length; i++) {
             float e = Float.parseFloat(expected[i]);
             if (Math.abs(e - logits[i]) > 0.02 + 0.002 * Math.abs(e)) fail("logit " + i + ": " + logits[i] + " != " + e);
         }
@@ -51,9 +63,19 @@ public final class ParityCheck {
                 .equals("\n    }\n});")) fail("closers: " + Engine.closers("", "a.set(new B() {\n    public void c() {"));
         System.out.println("--- if ---\n" + engine.complete(facts, head + "        if (test) {\n            Toast.", 96, 0.3f, null) + "\n---");
 
+        String[] broken = {"        TextView title = findViewById(R.id.title)", "        Buton save = findViewById(R.id.save);",
+                "        super.onCreat(b);"};
+        for (String bad : broken) {
+            long t = System.nanoTime();
+            String[] fixes = engine.fix(facts, head, bad, 3);
+            System.out.printf("fix %s -> %s   (%d ms)%n", bad.trim(), java.util.Arrays.toString(fixes), (System.nanoTime() - t) / 1_000_000);
+        }
+
         long t = System.nanoTime();
         engine.complete(facts, head + lines[2] + "u", 80, 0.3f, null);
         System.out.printf("next keystroke: %d ms%n", (System.nanoTime() - t) / 1_000_000);
+        engine.close();
+        model.close();
     }
 
     private static void fail(String why) {
