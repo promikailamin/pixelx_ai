@@ -9,6 +9,14 @@ on:
         type: choice
         options: [train, fetch]
         default: train
+      stage:
+        description: base = the large model; context = project facts and repairs
+        type: choice
+        options: [base, context]
+        default: base
+      hours:
+        description: GPU hours of this run
+        default: "4.5"
 
 permissions:
   contents: write
@@ -40,6 +48,7 @@ jobs:
       - name: Start the GPU run
         if: inputs.action == 'train'
         run: |
+          sed -i 's/^STAGE = "base"/STAGE = "${{ inputs.stage }}"/; s/^HOURS = "4.5"/HOURS = "${{ inputs.hours }}"/' kaggle/kernel.py
           cat > kaggle/kernel-metadata.json <<JSON
           {"id": "$KERNEL", "title": "pixelx-ai-train", "code_file": "kernel.py", "language": "python",
            "kernel_type": "script", "is_private": true, "enable_gpu": true, "enable_internet": true,
@@ -71,7 +80,8 @@ jobs:
         run: |
           kaggle kernels output "$KERNEL" -p out
           test -f out/checkpoint.pt
-          gh release view model-large >/dev/null 2>&1 ||
-            gh release create model-large --title "PixelX AI model (model-large)" --notes "Large model." --latest=false
-          gh release upload model-large out/pixelx-ai.bin out/checkpoint.pt out/report.json --clobber
+          if [ "${{ inputs.stage }}" = context ]; then TAG=model-context; else TAG=model-large; fi
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --title "PixelX AI model ($TAG)" --notes "Large model." --latest=false
+          gh release upload "$TAG" out/pixelx-ai.bin out/checkpoint.pt out/report.json --clobber
           { echo '```json'; cat out/report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

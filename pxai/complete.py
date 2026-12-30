@@ -27,7 +27,7 @@ def complete(model, tok, header, prefix, max_tokens=24, min_prob=0.3):
     out = ""
     for _ in range(max_tokens):
         with torch.no_grad():
-            p = model(torch.tensor([ids]))[0, -1].softmax(-1)
+            p = model(torch.tensor([ids], device=model.emb.weight.device))[0, -1].float().softmax(-1).cpu()
         if heal:
             mask = torch.tensor([bool(t) and (t.startswith(heal) or heal.startswith(t)) for t in tok.text])
             p = p * mask[:p.numel()]
@@ -81,3 +81,26 @@ def score(model, tok, records, count=300, thresholds=(0.3, 0.6)):
             whole_line=round(whole / count, 3),
         )
     return report
+
+
+def score_fixes(model, tok, records, count=60):
+    """How often the broken line of a held-out example comes back exactly as it was."""
+    ctx, right, tried = model.config["ctx"], 0, 0
+    for header, body in records[:count]:
+        lines = tok.decode(body.tolist()).rstrip("\n").split("\n")
+        prompt = tok.encode("\n".join(lines[:-1]) + "\n")
+        ids = [BOS] + tok.encode(tok.decode(header.tolist())) + prompt[-(ctx // 2):]
+        out = []
+        for _ in range(64):
+            if len(ids) >= ctx:
+                break
+            with torch.no_grad():
+                logits = model(torch.tensor([ids], device=model.emb.weight.device))[0, -1]
+            best = int(logits.argmax())
+            if best in (BOS, NEWLINE):
+                break
+            ids.append(best)
+            out.append(best)
+        tried += 1
+        right += tok.decode(out) == lines[-1]
+    return round(right / max(tried, 1), 3)
