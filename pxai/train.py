@@ -18,7 +18,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from complete import score, score_fixes
+from complete import score, score_fixes, score_repairs
+from repair import Repairs
 from export import export
 from model import PRESETS, Model
 from tokenizer import BOS, Tokenizer
@@ -30,6 +31,8 @@ AUTO = ("small", "medium")
 LARGE_TOKENS = 800_000_000
 # The second stage (--context data3): project facts and repairs, over a longer window.
 CONTEXT, CONTEXT_TOKENS, FIX_SHARE = 768, 300_000_000, 0.2
+# The third stage (--repair): repairs that say what is wrong, made afresh for every batch.
+REPAIR_TOKENS, REPAIR_SHARE = 500_000_000, 0.35
 
 
 def load(paths):
@@ -165,6 +168,7 @@ def main():
     p.add_argument("--resume", default="")
     p.add_argument("--probe", action="store_true")
     p.add_argument("--context", default="", help="data3/: run the second stage")
+    p.add_argument("--repair", action="store_true", help="third stage, with --context")
     a = p.parse_args()
     began = time.time()
     torch.set_num_threads(os.cpu_count())
@@ -219,12 +223,20 @@ def main():
         if not large:
             peak *= 0.5
         print("resumed after", done_tokens, "tokens", flush=True)
-    stage_start = state.get("stage_start", done_tokens) if state and a.context else done_tokens
+    stage = "repair" if a.repair else "context" if a.context else "base"
+    before = state.get("stage", "context" if "stage_start" in state else "base") if state else None
+    stage_start = state.get("stage_start", done_tokens) if before == stage and a.context else done_tokens
+    stage_tokens, share = (REPAIR_TOKENS, REPAIR_SHARE) if a.repair else (CONTEXT_TOKENS, FIX_SHARE)
     print("model", config, f"{model.count() / 1e6:.2f}M parameters", flush=True)
 
     batches = Batches(train, config["ctx"], seed=done_tokens % 100003 + 1, facts_weight=2 if a.context else 5)
     repairs = Batches(fixes, config["ctx"], seed=done_tokens % 99991 + 3, facts_weight=1, at_end=True) if fixes else None
     check = Batches(val, config["ctx"], seed=2)
+    held_out = None
+    if a.repair:                                    # Java files only: their header starts "//:java"
+        java_train = [(h, b) for h, b in train if h[:len(java)].tolist() == java]
+        repairs = Repairs(java_train, tok, config["ctx"], seed=done_tokens % 99991 + 3)
+        held_out = Repairs([r for r in val if r[0][:len(java)].tolist() == java], tok, config["ctx"], seed=4)
     fixed = [check() for _ in range(8)]          # stays on the CPU, with the int8 copy
     scaler = torch.amp.GradScaler("cuda", enabled=gpu)
     budget = a.hours * 3600 - 600 - (time.time() - began)  # the rest is for scoring and export
@@ -232,7 +244,7 @@ def main():
 
     def save(with_score):
         torch.save({"config": config, "model": model.state_dict(), "opt": opt.state_dict(),
-                    "tokens": done_tokens, "stage_start": stage_start}, out / "checkpoint.pt")
+                    "tokens": done_tokens, "stage_start": stage_start, "stage": stage}, out / "checkpoint.pt")
         model.eval()
         quantized = export(model, tok, out / "pixelx-ai.bin")
         with torch.no_grad():
@@ -242,7 +254,9 @@ def main():
         if with_score:
             quantized.to(device)
             report["completion"] = score(quantized, tok, val, count=100 if large else 300)
-            if fix_val:
+            if held_out:
+                report["repaired"] = score_repairs(quantized, held_out)
+            elif fix_val:
                 report["repaired"] = score_fixes(quantized, tok, fix_val)
         (out / "report.json").write_text(json.dumps(report, indent=1))
         print("report", json.dumps(report), flush=True)
@@ -253,8 +267,8 @@ def main():
         if a.context:
             done = done_tokens - stage_start
             warm = min(1.0, (done + step_size * config["ctx"]) / 4e6)
-            curve = 0.5 * (1 + math.cos(math.pi * min(done / CONTEXT_TOKENS, 1.0)))
-            lr = 4e-4 * warm * max(0.1, curve)
+            curve = 0.5 * (1 + math.cos(math.pi * min(done / stage_tokens, 1.0)))
+            lr = (3e-4 if a.repair else 4e-4) * warm * max(0.1, curve)
         elif large:
             warm = min(1.0, (done_tokens + step_size * config["ctx"]) / 4e6)
             curve = 0.5 * (1 + math.cos(math.pi * min(done_tokens / LARGE_TOKENS, 1.0)))
@@ -264,7 +278,7 @@ def main():
             lr = peak * warm * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * elapsed / budget)))
         for g in opt.param_groups:
             g["lr"] = lr
-        fix = repairs is not None and (step * FIX_SHARE) % 1 + FIX_SHARE >= 1
+        fix = repairs is not None and (step * share) % 1 + share >= 1
         x, y = (t.to(device) for t in (repairs if fix else batches)(step_size))
         loss = loss_of(model, x, y, bf16)
         scaler.scale(loss).backward()

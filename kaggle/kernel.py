@@ -18,7 +18,9 @@ def run(*command):
 
 run("git", "clone", "-q", "--depth", "1", REPO, "/tmp/pixelx_ai")
 resume = []
-for release in (["model-context"] if STAGE == "context" else []) + ["model-large"]:
+releases = {"base": ["model-large"], "context": ["model-context", "model-large"],
+            "repair": ["model-repair", "model-context"]}[STAGE]
+for release in releases:
     try:
         urllib.request.urlretrieve(REPO + "/releases/download/" + release + "/checkpoint.pt", "/tmp/checkpoint.pt")
         resume = ["--resume", "/tmp/checkpoint.pt"]
@@ -27,8 +29,10 @@ for release in (["model-context"] if STAGE == "context" else []) + ["model-large
     except urllib.error.HTTPError as e:
         if e.code != 404:       # anything else must not restart the model from nothing
             raise
-if STAGE == "context" and not resume:
-    raise SystemExit("the second stage needs the large model's checkpoint")
-context = ["--context", "/tmp/pixelx_ai/data3"] if STAGE == "context" else []
+if STAGE != "base" and not resume:
+    raise SystemExit("this stage needs the large model's checkpoint")
+context = ["--context", "/tmp/pixelx_ai/data3"] if STAGE != "base" else []
+if STAGE == "repair":
+    context.append("--repair")
 run("python", "-u", "/tmp/pixelx_ai/pxai/train.py", "--data", "/tmp/pixelx_ai/data2", "--out", "/kaggle/working",
     "--size", "large", "--hours", HOURS, *resume, *context)

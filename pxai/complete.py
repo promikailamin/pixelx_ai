@@ -2,8 +2,10 @@
 import random
 import re
 
+import numpy as np
 import torch
 
+from repair import CODES
 from tokenizer import BOS
 
 NEWLINE = 10
@@ -104,3 +106,26 @@ def score_fixes(model, tok, records, count=60):
         tried += 1
         right += tok.decode(out) == lines[-1]
     return round(right / max(tried, 1), 3)
+
+
+def score_repairs(model, source, count=30):
+    """For every kind of error, how often the broken line comes back exactly as it was."""
+    ctx, out = model.config["ctx"], {}
+    source.rng = np.random.default_rng(4)           # the same examples every time
+    for code in CODES:
+        right = 0
+        for _ in range(count):
+            header, prompt, target, _ = source.one(only=code)
+            ids, made = [BOS] + header + prompt, []
+            while len(made) < 64 and len(ids) < ctx:
+                with torch.no_grad():
+                    logits = model(torch.tensor([ids], device=model.emb.weight.device))[0, -1]
+                best = int(logits.argmax())
+                if best in (BOS, NEWLINE):
+                    break
+                ids.append(best)
+                made.append(best)
+            right += made == target[:-1]
+        out[code] = round(right / count, 3)
+    out["all"] = round(sum(out.values()) / len(CODES), 3)
+    return out

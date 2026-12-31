@@ -64,7 +64,8 @@ jobs:
       - name: Fetch the trained model
         id: model
         run: |
-          if gh release download model-context -p pixelx-ai.bin -D plugin/src/main/assets; then
+          if gh release download model-repair -p pixelx-ai.bin -D plugin/src/main/assets ||
+             gh release download model-context -p pixelx-ai.bin -D plugin/src/main/assets; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::No trained model yet, so no plugin APK."

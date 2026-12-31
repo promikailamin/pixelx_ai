@@ -10,9 +10,9 @@ on:
         options: [train, fetch]
         default: train
       stage:
-        description: base = the large model; context = project facts and repairs
+        description: base = the large model; context = project facts; repair = fixing red lines
         type: choice
-        options: [base, context]
+        options: [base, context, repair]
         default: base
       hours:
         description: GPU hours of this run
@@ -80,7 +80,7 @@ jobs:
         run: |
           kaggle kernels output "$KERNEL" -p out
           test -f out/checkpoint.pt
-          if [ "${{ inputs.stage }}" = context ]; then TAG=model-context; else TAG=model-large; fi
+          case "${{ inputs.stage }}" in base) TAG=model-large ;; *) TAG="model-${{ inputs.stage }}" ;; esac
           gh release view "$TAG" >/dev/null 2>&1 ||
             gh release create "$TAG" --title "PixelX AI model ($TAG)" --notes "Large model." --latest=false
           gh release upload "$TAG" out/pixelx-ai.bin out/checkpoint.pt out/report.json --clobber
