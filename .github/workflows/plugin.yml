@@ -31,6 +31,8 @@ jobs:
       - name: Compare with PyTorch
         run: |
           pip install -q numpy torch
+          gh release download model -p checkpoint.pt ||
+          gh release download model-repair -p checkpoint.pt ||
           gh release download model-context -p checkpoint.pt
           gcc -O3 -ffast-math -shared -fPIC -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
               plugin/src/main/cpp/pxai.c -o libpxai.so -lm
@@ -64,7 +66,8 @@ jobs:
       - name: Fetch the trained model
         id: model
         run: |
-          if gh release download model-repair -p pixelx-ai.bin -D plugin/src/main/assets ||
+          if gh release download model -p pixelx-ai.bin -D plugin/src/main/assets ||
+             gh release download model-repair -p pixelx-ai.bin -D plugin/src/main/assets ||
              gh release download model-context -p pixelx-ai.bin -D plugin/src/main/assets; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else

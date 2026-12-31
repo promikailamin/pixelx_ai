@@ -18,8 +18,8 @@ def run(*command):
 
 run("git", "clone", "-q", "--depth", "1", REPO, "/tmp/pixelx_ai")
 resume = []
-releases = {"base": ["model-large"], "context": ["model-context", "model-large"],
-            "repair": ["model-repair", "model-context"]}[STAGE]
+# There is one model, in the release "model". The other names are where it was kept before.
+releases = ["model", "model-repair", "model-context", "model-large"]
 for release in releases:
     try:
         urllib.request.urlretrieve(REPO + "/releases/download/" + release + "/checkpoint.pt", "/tmp/checkpoint.pt")

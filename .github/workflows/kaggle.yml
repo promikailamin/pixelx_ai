@@ -80,8 +80,8 @@ jobs:
         run: |
           kaggle kernels output "$KERNEL" -p out
           test -f out/checkpoint.pt
-          case "${{ inputs.stage }}" in base) TAG=model-large ;; *) TAG="model-${{ inputs.stage }}" ;; esac
+          TAG=model          # one model: every stage upgrades it
           gh release view "$TAG" >/dev/null 2>&1 ||
-            gh release create "$TAG" --title "PixelX AI model ($TAG)" --notes "Large model." --latest=false
+            gh release create "$TAG" --title "PixelX AI model ($TAG)" --notes "The PixelX AI model." --latest=false
           gh release upload "$TAG" out/pixelx-ai.bin out/checkpoint.pt out/report.json --clobber
           { echo '```json'; cat out/report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

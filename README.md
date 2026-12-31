@@ -44,8 +44,8 @@ ids. It does not reason about program logic. Java and layout XML only; no Kotlin
 built by `pxai/fetch2.sh` and `pxai/prepare2.py` from `data2/sources.txt`. Comments, licence text, documents
 and string resources are left out; licences are in `data2/licenses/`. Each record starts with a file-type
 line (`//:java`, `//:kt`, `//:xml`, `//:cpp`, `//:build`, `//:json`). It is trained with `size=large` and
-released as `model-large`. A second stage (`pxai/prepare3.py`, `data3/`, stage `context`) teaches it facts about the project's other
-classes and repairing a marked line; it is released as `model-context`, which the plugin ships. On the phone
+released in `model`. A second stage (`pxai/prepare3.py`, `data3/`, stage `context`) teaches it facts about the project's other
+classes and repairing a marked line; every stage upgrades that one release, `model`, which the plugin ships. On the phone
 it runs in C (`plugin/src/main/cpp`).
 
 ## Data
