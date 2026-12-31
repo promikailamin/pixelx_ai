@@ -8,7 +8,7 @@ An example reads
     <the line as it should be>
 
 The one-letter code says what kind of error the editor reports; PixelX derives it from the
-compiler's message (ui/RepairCode.java):
+compiler's message (analysis/QuickFix.java):
     s syntax   n unknown name   t unknown type   m no such method   f no such field
     a wrong arguments   c wrong type   o other
 """
@@ -131,8 +131,93 @@ def other(line, rng):
     return pick(options, rng) if options else None
 
 
+# Mistakes people are known to make: (code, what a correct line has, what gets written instead).
+# PixelX's QuickFix has the same list the other way round.
+MISTAKES = [
+    ("t", r'\bString\b', r'string'),
+    ("t", r'\bint\b', r'Int'),
+    ("t", r'\bint\b', r'integer'),
+    ("t", r'\bboolean\b', r'bool'),
+    ("t", r'\bboolean\b', r'boolen'),
+    ("t", r'\bString\b(?= \w+ =)', r'str'),
+    ("n", r'\btrue\b', r'True'),
+    ("n", r'\bfalse\b', r'False'),
+    ("n", r'\bnull\b', r'NULL'),
+    ("n", r'\bnull\b', r'nil'),
+    ("s", r'\belse if\b', r'elseif'),
+    ("s", r'\belse if\b', r'elif'),
+    ("s", r'<=', r'=<'),
+    ("s", r'>=', r'=>'),
+    ("s", r'!=', r'<>'),
+    ("s", r'&&', r'and'),
+    ("s", r'\|\|', r'or'),
+    ("s", r';$', r','),
+    ("s", r';$', r':'),
+    ("s", r'"([^"\\]{2,})"', r"'\1'"),
+    ("c", r'==(?=[^;]*\)\s*\{?$)', r'='),
+    ("o", r'("[^"]*")\.equals\((\w+)\)', r'\2 == \1'),
+    ("o", r'(\w+)\.equals\(("[^"]*")\)', r'\1 == \2'),
+    ("m", r'System\.out\.println\(', r'print('),
+    ("m", r'System\.out\.println\(', r'System.print('),
+    ("m", r'\bLog\.d\(', r'Log.debug('),
+    ("m", r'\bLog\.e\(', r'Log.error('),
+    ("m", r'Toast\.makeText\(', r'Toast.make('),
+    ("f", r'Toast\.LENGTH_SHORT', r'Toast.SHORT'),
+    ("f", r'Toast\.LENGTH_LONG', r'Toast.LONG'),
+    ("m", r'\.setVisibility\(View\.VISIBLE\)', r'.setVisible(true)'),
+    ("m", r'\.setVisibility\(View\.GONE\)', r'.setVisible(false)'),
+    ("m", r'\.setVisibility\(View\.GONE\)', r'.hide()'),
+    ("m", r'\.setOnClickListener\(', r'.setOnClick('),
+    ("m", r'\.setEnabled\(', r'.setEnable('),
+    ("m", r'\.setChecked\(', r'.setCheck('),
+    ("m", r'\.setImageResource\(', r'.setImage('),
+    ("m", r'\.setTextColor\(', r'.setColor('),
+    ("m", r'\.getText\(\)\.toString\(\)', r'.getString()'),
+    ("m", r'\.getText\(\)\.toString\(\)', r'.getValue()'),
+    ("m", r'\bstartActivity\(', r'startIntent('),
+    ("m", r'\.equals\(', r'.equalTo('),
+    ("m", r'\.toString\(\)', r'.toStr()'),
+    ("m", r'\.size\(\)', r'.length()'),
+    ("f", r'\.size\(\)', r'.length'),
+    ("m", r'\.length\(\)', r'.size()'),
+    ("f", r'\.length\b(?!\()', r'.size'),
+    ("m", r'\.add\(', r'.push('),
+    ("m", r'\.add\(', r'.append('),
+    ("m", r'\.put\(', r'.add('),
+    ("o", r'\.get\((\w+)\)', r'[\1]'),
+    ("m", r'Integer\.parseInt\(', r'Integer.parse('),
+    ("m", r'Integer\.parseInt\(', r'parseInt('),
+    ("m", r'Integer\.parseInt\(', r'int.parseInt('),
+    ("m", r'\bfindViewById\(', r'findById('),
+    ("m", r'\bfindViewById\(', r'getElementById('),
+    ("c", r'\((?:TextView|Button|EditText|ImageView)\) (?=findViewById)', r''),
+    ("c", r'(?<=\d)f\b', r''),
+    ("c", r'\.charAt\(0\)', r''),
+    ("c", r' != 0(?=\))', r''),
+    ("a", r'(?<=[(,])v\.getContext\(\)', r'this'),
+    ("a", r'(?<=[(,])(?:getApplicationContext|requireContext|getActivity)\(\)', r'this'),
+    ("s", r'\bfor \((\w[\w<>]*) (\w+) : ', r'foreach (\1 \2 in '),
+    ("o", r'^(\s*)try \{ (.+?) \} catch \(\w+ \w+\) \{[^{}]*\}$', r'\1\2'),
+    ("o", r'^(\s*)(?:int|String) (?=\w+ =)', r'\1var '),
+]
+MISTAKES = [(code, re.compile(pattern), wrong) for code, pattern, wrong in MISTAKES]
+
+
+def known(line, rng, only=None):
+    """(code, broken line) from the list of common mistakes, or None when none fits the line."""
+    fits = [m for m in MISTAKES if (not only or m[0] == only) and m[1].search(line)]
+    if not fits:
+        return None
+    code, pattern, wrong = pick(fits, rng)
+    return code, pattern.sub(wrong, line, count=1)
+
+
 def corrupt(line, names, rng):
     """(code, broken line), or None when this line offers no mistake to make."""
+    if rng.random() < 0.4:
+        made = known(line, rng)
+        if made and made[1] != line and made[1].strip():
+            return made
     for _ in range(4):
         code = pick("sssnnmmttfaaacco", rng)
         if code == "s":
