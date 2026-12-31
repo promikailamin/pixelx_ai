@@ -67,7 +67,7 @@ public final class ParityCheck {
                 "        super.onCreat(b);"};
         for (String bad : broken) {
             long t = System.nanoTime();
-            String[] fixes = engine.fix(facts, head, bad, 3);
+            String[] fixes = engine.repair(facts, head, bad, "    }\n}\n", "o", 3);
             System.out.printf("fix %s -> %s   (%d ms)%n", bad.trim(), java.util.Arrays.toString(fixes), (System.nanoTime() - t) / 1_000_000);
         }
 

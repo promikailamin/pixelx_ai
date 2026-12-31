@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
  * The whole public face of the plugin; PixelX calls it by reflection, so keep the signatures:
  * {@code new Engine(InputStream)},
  * {@code complete(facts, prefix, maxTokens, minProbability, partial)},
- * {@code fix(facts, prefix, brokenLine, count)}, {@code cancel()}, {@code close()}.
+ * {@code repair(facts, prefix, brokenLine, after, code, count)}, {@code cancel()}, {@code close()}.
  */
 public final class Engine {
     private static final Pattern HEAL = Pattern.compile("(?:[A-Z]?[a-z]+|[A-Z]+| +)$");
@@ -162,16 +162,26 @@ public final class Engine {
      *
      * @param prefix the file up to the broken line, ending in a newline
      * @param broken the line the editor marks, without its newline
+     * @param after  the lines below it, or ""
+     * @param code   what kind of error it is, one letter of "snmtfaco" (pxai/repair.py)
      * @return up to count different lines, the likeliest first; none of them equals the broken one
      */
-    public synchronized String[] fix(String facts, String prefix, String broken, int count) {
+    public synchronized String[] repair(String facts, String prefix, String broken, String after,
+                                        String code, int count) {
         cancelled = false;
         Tokenizer tok = model.tokenizer;
         prefix = asTrained(Tokenizer.clean(prefix));
         if (prefix.length() > 1800) prefix = prefix.substring(prefix.length() - 1800);
         broken = Tokenizer.clean(broken);
+        StringBuilder below = new StringBuilder();
+        int lines = 0;
+        for (String line : asTrained(Tokenizer.clean(after) + "\n").split("\n")) {
+            if (line.trim().isEmpty()) continue;
+            below.append("//+").append(line).append('\n');
+            if (++lines == 4) break;
+        }
         List<Integer> head = head(typed(facts));
-        List<Integer> body = tok.encode(prefix + "//?" + broken + "\n");
+        List<Integer> body = tok.encode(prefix + below + "//?" + code + " " + broken + "\n");
         int room = model.ctx - 72 - head.size() - 1;
         if (body.size() > room) body = body.subList(body.size() - room, body.size());
         int start = read(head, body);
